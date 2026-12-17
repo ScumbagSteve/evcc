@@ -1,14 +1,6 @@
 <template>
 	<div>
-		<div class="chart-container my-3">
-			<Chart
-				ref="chartRef"
-				type="line"
-				:data="chartData"
-				:options="chartOptions"
-				:height="150"
-			/>
-		</div>
+		<div ref="chartEl" class="price-chart mb-3"></div>
 		<LegendList :legends="legends" />
 	</div>
 </template>
@@ -16,293 +8,147 @@
 <script lang="ts">
 import { defineComponent, type PropType } from "vue";
 import {
-	Chart as ChartJS,
-	CategoryScale,
-	LinearScale,
-	LineController,
-	LineElement,
-	PointElement,
-	Title,
-	Tooltip,
-	Legend as ChartLegendPlugin,
-	type ChartOptions,
-	type ChartData,
-} from "chart.js";
-import { Chart } from "vue-chartjs";
-import type { EvoptData } from "./TimeSeriesDataTable.vue";
+	axisNameStyle,
+	echarts,
+	boundaryAxis,
+	FONT_FAMILY,
+	forecastYAxis,
+	hoverDot,
+	tooltipStyle,
+	tooltipTable,
+	lineDefaults,
+} from "../Forecast/echarts";
+import { slotStarts } from "../Energy/subPanel";
 import type { CURRENCY } from "@/types/evcc";
 import formatter from "@/mixins/formatter";
-import colors from "@/colors";
+import slotChart from "./slotChart";
+import colors, { lighterColor, setAlpha } from "@/colors";
 import LegendList from "../Sessions/LegendList.vue";
 import type { Legend } from "../Sessions/types";
-
-const tension = 0;
-
-ChartJS.register(
-	CategoryScale,
-	LinearScale,
-	LineController,
-	LineElement,
-	PointElement,
-	Title,
-	Tooltip,
-	ChartLegendPlugin
-);
+import { slotXAxis, dayBoundarySeries, formatSlotRange } from "./chart";
 
 export default defineComponent({
 	name: "PriceChart",
-	components: {
-		Chart,
-		LegendList,
-	},
-	mixins: [formatter],
+	components: { LegendList },
+	mixins: [formatter, slotChart],
 	props: {
-		evopt: {
-			type: Object as PropType<EvoptData>,
-			required: true,
-		},
-		timestamp: {
-			type: String,
-			default: "",
-		},
 		currency: {
 			type: String as PropType<CURRENCY>,
 			required: true,
 		},
 	},
 	computed: {
-		timeLabels(): string[] {
-			const startTime = new Date(this.timestamp);
-			return this.evopt.req.time_series.dt.map((_, index) => {
-				// Calculate cumulative time from dt array
-				let cumulativeSeconds = 0;
-				for (let i = 0; i < index; i++) {
-					cumulativeSeconds += this.evopt.req.time_series.dt[i] || 0;
-				}
-
-				const currentTime = new Date(startTime.getTime() + cumulativeSeconds * 1000);
-				const hour = currentTime.getHours();
-				const minute = currentTime.getMinutes();
-
-				// Only show labels at exact hour boundaries divisible by 4
-				if (minute === 0 && hour % 4 === 0) {
-					return hour.toString();
-				}
-				return "";
-			});
+		lines(): { label: string; color: string; data: number[] }[] {
+			const ts = this.evopt.req.time_series;
+			return [
+				{ label: "Grid Import", color: colors.price || "", data: this.perKWh(ts.p_N) },
+				{ label: "Grid Export", color: colors.export || "", data: this.perKWh(ts.p_E) },
+			];
 		},
-		chartData(): ChartData {
-			const datasets: any[] = [];
-
-			// Price data only
-			datasets.push(...this.getPriceDatasets());
-
+		chartOption(): Record<string, unknown> {
 			return {
-				labels: this.timeLabels,
-				datasets: datasets,
-			};
-		},
-		chartOptions(): ChartOptions {
-			return {
-				responsive: true,
-				maintainAspectRatio: false,
-				color: colors.text || "",
 				animation: false,
-				interaction: {
-					mode: "index",
-					intersect: false,
+				textStyle: { fontFamily: FONT_FAMILY },
+				grid: { top: 28, right: 36, bottom: 34, left: 0, borderWidth: 0 },
+				tooltip: {
+					trigger: "axis",
+					axisPointer: {
+						type: "line",
+						lineStyle: { color: colors.muted || "", opacity: 0.4 },
+					},
+					...tooltipStyle(colors.text || ""),
+					formatter: this.tooltipFormatter,
 				},
-				elements: {
-					point: {
-						radius: 0, // Hide points by default
-						hoverRadius: 6, // Show points on hover
+				xAxis: [slotXAxis(this.times, this.weekdayShort), boundaryAxis(this.times.length)],
+				yAxis: forecastYAxis({
+					min: (range: { min: number }) => Math.min(0, range.min),
+					position: "right",
+					splitNumber: 3,
+					name: this.pricePerKWhUnit(this.currency, true),
+					...axisNameStyle(),
+					axisLabel: {
+						color: colors.muted || "",
+						formatter: this.fmtTick,
 					},
-				},
-				plugins: {
-					title: { display: false },
-					legend: { display: false },
-					tooltip: {
-						backgroundColor: "#000000cc",
-						boxPadding: 5,
-						usePointStyle: false,
-						borderWidth: 0.00001,
-						mode: "index",
-						intersect: false,
-						callbacks: {
-							title: (context) => {
-								const index = context[0]?.dataIndex;
-								return this.formatTimeRange(index ?? 0);
-							},
-							label: (context) => {
-								const label = context.dataset.label || "";
-								const value = context.parsed.y ?? 0;
-								// Price axis (currency/kWh)
-								return `${label}: ${this.formatPrice(value)}`;
-							},
-						},
-					},
-					datalabels: {
-						display: false,
-					},
-				},
-				scales: {
-					x: {
-						title: {
-							display: false,
-						},
-						grid: {
-							display: true,
-							drawOnChartArea: true,
-							drawTicks: true,
-							color: "transparent",
-							tickLength: 4,
-						},
-						ticks: {
-							autoSkip: false,
-							maxRotation: 0,
-							minRotation: 0,
-							callback: (_value, index) => {
-								const startTime = new Date(this.timestamp);
-
-								// Calculate cumulative time from dt array
-								let cumulativeSeconds = 0;
-								for (let i = 0; i < index; i++) {
-									cumulativeSeconds += this.evopt.req.time_series.dt[i] || 0;
-								}
-
-								const currentTime = new Date(
-									startTime.getTime() + cumulativeSeconds * 1000
-								);
-								const hour = currentTime.getHours();
-								const minute = currentTime.getMinutes();
-
-								// Show ticks at exact hour boundaries
-								if (minute === 0) {
-									// Show labels only at hours divisible by 4
-									const step = window.innerWidth < 576 ? 6 : 4;
-									if (hour % step === 0) {
-										return hour.toString();
-									}
-									// Show tick but no label for other hours
-									return "";
-								}
-								// Return undefined to skip this tick entirely
-								return undefined;
-							},
-						},
-					},
-					y: {
-						type: "linear",
-						position: "left",
-						title: {
-							display: true,
-							text: this.pricePerKWhUnit(this.currency, false),
-						},
-						grid: {
-							drawOnChartArea: true,
-						},
-						// Keep scales purely based on values, no fixed boundaries
-					},
-				},
+				}),
+				series: [dayBoundarySeries(this.times), ...this.lines.flatMap(this.lineSeries)],
 			};
 		},
 		legends(): Legend[] {
-			return this.chartData.datasets
-				.filter((dataset) => !dataset.hidden)
-				.map((dataset) => {
-					const label = dataset.label || "";
-
-					return {
-						label,
-						color: (dataset.backgroundColor || dataset.borderColor) as string,
-						value: "", // Required by Legend type, but not used in this context
-						type: "line",
-					};
-				});
+			return this.lines.map((line) => ({
+				label: line.label,
+				color: line.color,
+				value: this.fmtPriceRange(
+					Math.min(...line.data),
+					Math.max(...line.data),
+					this.currency
+				),
+				type: "line",
+			}));
 		},
 	},
 	methods: {
-		getPriceDatasets() {
-			const datasets: any[] = [];
-
-			// Convert raw price (currency/Wh) to the display unit per kWh (e.g. ct/kWh)
+		// whole ct, a currency without subunit keeps its decimals
+		fmtTick(value: number): string {
 			const factor = this.pricePerKWhDisplayFactor(this.currency);
-			const convertPrice = (price: number): number => price * 1000 * factor;
-
-			// Grid Import Price (solid line, price color)
-			datasets.push({
-				label: "Import",
-				data: this.evopt.req.time_series.p_N.map(convertPrice),
-				borderColor: colors.grid,
-				backgroundColor: colors.grid,
-				fill: false,
-				tension,
-				stepped: true,
-				borderJoinStyle: "round",
-				borderCapStyle: "round",
-				pointRadius: 0,
-				pointHoverRadius: 6,
-				borderWidth: 2,
-				yAxisID: "y",
-				type: "line" as const,
-			});
-
-			// Grid Export Price (solid line, price color)
-			datasets.push({
-				label: "Export",
-				data: this.evopt.req.time_series.p_E.map(convertPrice),
-				borderColor: colors.price,
-				backgroundColor: colors.price,
-				fill: false,
-				tension,
-				stepped: true,
-				borderJoinStyle: "round",
-				borderCapStyle: "round",
-				pointRadius: 0,
-				pointHoverRadius: 6,
-				borderWidth: 2,
-				yAxisID: "y",
-				type: "line" as const,
-			});
-
-			return datasets;
+			return this.fmtNumber(value * factor, factor > 1 ? 0 : 2);
 		},
-		formatPrice(price: number): string {
-			// price is already in display unit (see convertPrice); undo the factor so the
-			// formatter re-applies it and appends the matching unit
-			const factor = this.pricePerKWhDisplayFactor(this.currency);
-			return this.fmtPricePerKWh(price / factor, this.currency);
+		// request prices are per Wh, a split slot keeps its price
+		perKWh(prices: number[]): number[] {
+			return this.parents.map((p) => (prices[p] ?? 0) * 1000);
 		},
-
-		formatTimeRange(index: number): string {
-			const startTime = new Date(this.timestamp);
-
-			// Calculate cumulative time from dt array
-			let cumulativeSeconds = 0;
-			for (let i = 0; i < index; i++) {
-				cumulativeSeconds += this.evopt.req.time_series.dt[i] || 0;
-			}
-
-			const slotStart = new Date(startTime.getTime() + cumulativeSeconds * 1000);
-			const slotDuration = this.evopt.req.time_series.dt[index] || 0;
-			const slotEnd = new Date(slotStart.getTime() + slotDuration * 1000);
-
-			const formatTime = (date: Date): string => {
-				const hours = date.getHours().toString().padStart(2, "0");
-				const minutes = date.getMinutes().toString().padStart(2, "0");
-				return `${hours}:${minutes}`;
-			};
-
-			return `${formatTime(slotStart)} - ${formatTime(slotEnd)}`;
+		// stepped line with a glow fading out below, like the price forecast
+		lineSeries(line: { label: string; color: string; data: number[] }) {
+			const transparent = setAlpha(line.color, "00") || line.color;
+			return [
+				{
+					type: "line",
+					xAxisIndex: 1,
+					// a price holds for its whole slot, until the next slot's start
+					step: "end",
+					data: slotStarts(line.data),
+					symbol: "none",
+					silent: true,
+					lineStyle: { color: line.color, ...lineDefaults },
+					areaStyle: {
+						color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+							{ offset: 0, color: lighterColor(line.color) || line.color },
+							{ offset: 0.75, color: transparent },
+							{ offset: 1, color: transparent },
+						]),
+					},
+				},
+				// the stepped line has its points on the slot boundaries. This invisible line
+				// carries tooltip and hover dot on the slot's center
+				{
+					name: line.label,
+					type: "line",
+					data: line.data,
+					...hoverDot(line.color, { opacity: 0 }),
+					showSymbol: false,
+					lineStyle: { opacity: 0 },
+					z: 3,
+				},
+			];
+		},
+		tooltipFormatter(
+			params: { dataIndex: number; seriesName?: string; value?: number }[]
+		): string {
+			const first = params[0];
+			if (!first) return "";
+			const rows = params.map((p) => ({
+				name: p.seriesName,
+				values: [this.fmtPricePerKWh(p.value, this.currency)],
+			}));
+			return tooltipTable(formatSlotRange(this.times, this.dt, first.dataIndex), rows);
 		},
 	},
 });
 </script>
 
 <style scoped>
-.chart-container {
-	position: relative;
-	height: 150px;
+.price-chart {
+	height: 178px;
 	width: 100%;
 }
 </style>

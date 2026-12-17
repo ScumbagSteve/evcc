@@ -31,7 +31,7 @@ import (
 	"github.com/volkszaehler/mbmd/meters/rs485"
 )
 
-// https://www.em2go.de/download2/ModBus TCP Registers EM2GO  Series.pdf
+// https://media.elv.com/file/252210_modbus_tcp_register.pdf
 
 // Em2Go charger implementation
 type Em2Go struct {
@@ -49,7 +49,6 @@ const (
 	em2GoRegErrorCode       = 4   // Uint16 RO ENUM
 	em2GoRegCurrents        = 6   // Uint16 RO 0.1A
 	em2GoRegPower           = 12  // Uint32 RO 1W
-	em2GoRegEnergy          = 28  // Uint32 RO 0.1KWh
 	em2GoRegMaxCurrent      = 32  // Uint16 RO 0.1A
 	em2GoRegMinCurrent      = 34  // Uint16 RO 0.1A
 	em2GoRegCableMaxCurrent = 36  // Uint16 RO 0.1A
@@ -65,6 +64,9 @@ const (
 
 	//removed due to unreliable session energy when pausing or switching phases
 	//em2GoRegChargedEnergy   = 72  // Uint16 RO 0.1kWh
+
+	//removed since total energy only updates every 10min by adding session energy, evcc integrates power instead
+	//em2GoRegEnergy          = 28  // Uint32 RO 0.1KWh
 )
 
 func init() {
@@ -78,27 +80,25 @@ func NewEm2GoFromConfig(ctx context.Context, other map[string]any) (api.Charger,
 		modbus.TcpSettings `mapstructure:",squash"`
 		Connector          int // TODO remove deprecated
 	}{
-		TcpSettings: modbus.TcpSettings{ID: 255},
+		TcpSettings: modbus.TcpSettings{
+			ID:    255,
+			Delay: 60 * time.Millisecond,
+		},
 	}
 
 	if err := util.DecodeOther(other, &cc); err != nil {
 		return nil, err
 	}
 
-	return NewEm2Go(ctx, cc.URI, cc.ID)
+	return NewEm2Go(ctx, cc.TcpSettings)
 }
 
 // NewEm2Go creates Em2Go charger
-func NewEm2Go(ctx context.Context, uri string, slaveID uint8) (api.Charger, error) {
-	uri = util.DefaultPort(uri, 502)
-
-	conn, err := modbus.NewConnection(ctx, uri, "", "", 0, modbus.Tcp, slaveID)
+func NewEm2Go(ctx context.Context, settings modbus.TcpSettings) (api.Charger, error) {
+	conn, err := settings.Connection(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	// Add delay of 60 milliseconds between requests
-	conn.Delay(60 * time.Millisecond)
 
 	log := util.NewLogger("em2go")
 	conn.Logger(log.TRACE)
@@ -288,17 +288,8 @@ func (wb *Em2Go) CurrentPower() (float64, error) {
 	return rs485.RTUUint32ToFloat64(b), nil
 }
 
-var _ api.MeterEnergy = (*Em2Go)(nil)
-
-// TotalEnergy implements the api.MeterEnergy interface
-func (wb *Em2Go) TotalEnergy() (float64, error) {
-	b, err := wb.conn.ReadHoldingRegisters(em2GoRegEnergy, 2)
-	if err != nil {
-		return 0, err
-	}
-
-	return rs485.RTUUint32ToFloat64(b) / 10, nil
-}
+// api.MeterEnergy is not implemented: the total energy register only updates every 10min and
+// loses energy when the session counter resets on phase switches, so evcc integrates CurrentPower instead
 
 // getPhaseValues returns 3 register values offset by 2
 func (wb *Em2Go) getPhaseValues(reg uint16) (float64, float64, float64, error) {

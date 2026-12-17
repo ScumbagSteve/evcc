@@ -19,6 +19,7 @@ import (
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/api/implement"
 	"github.com/evcc-io/evcc/charger/warp"
+	"github.com/evcc-io/evcc/core/loadpoint"
 	"github.com/evcc-io/evcc/util"
 	"github.com/evcc-io/evcc/util/request"
 )
@@ -39,6 +40,8 @@ type WarpWS struct {
 	log        *util.Logger
 	meterIndex uint
 
+	lp loadpoint.API
+
 	mu sync.RWMutex
 
 	// capabilities
@@ -49,8 +52,9 @@ type WarpWS struct {
 	maxCurrent int64 // input from evcc
 
 	// meter
-	meter    warp.MeterValues
-	meterMap map[int]int
+	meter                    warp.MeterValues
+	meterMap                 map[int]int
+	hasCurrents, hasVoltages bool // meter actually reports per-phase currents/voltages
 
 	// nfc
 	chargeTracker warp.ChargeTrackerCurrentCharge
@@ -234,7 +238,11 @@ func parseURI(uri string) (string, error) {
 		return "", err
 	}
 
-	u.Scheme = "ws"
+	if u.Scheme == "https" {
+		u.Scheme = "wss"
+	} else {
+		u.Scheme = "ws"
+	}
 	u.Path = path.Join(u.Path, "/ws")
 
 	return u.String(), nil
@@ -268,6 +276,11 @@ func (w *WarpWS) handleConnection(ctx context.Context, role wsRole, conn *websoc
 				return err
 			}
 
+			// the energy manager has its own meters, evse and ev topics that must not overwrite the charger's
+			if role == wsRolePM && !isPmTopic(event.Topic) {
+				continue
+			}
+
 			// only drop PM topics on the main WS when a dedicated PM connection exists;
 			// on single-WS setups (WARP3) PM events arrive here and must be processed
 			if role == wsRoleMain && w.pm != w.Connection && isPmTopic(event.Topic) {
@@ -292,7 +305,10 @@ func (w *WarpWS) handleEvent(topic string, payload json.RawMessage) error {
 	var err error
 	switch topic {
 	case "charge_tracker/current_charge":
-		err = json.Unmarshal(payload, &w.chargeTracker)
+		var res warp.ChargeTrackerCurrentCharge
+		if err = json.Unmarshal(payload, &res); err == nil {
+			w.chargeTracker = res
+		}
 	case "ev/state":
 		err = json.Unmarshal(payload, &w.evState)
 	case "evse/external_current":
@@ -302,15 +318,21 @@ func (w *WarpWS) handleEvent(topic string, payload json.RawMessage) error {
 	case "evse/user_enabled":
 		err = json.Unmarshal(payload, &w.evse.UserEnabled)
 	case "evse/state":
-		err = json.Unmarshal(payload, &w.evse.State)
+		prev, _ := w.statusFromEvseStatus(w.evse.State.Iec61851State)
+		if err = json.Unmarshal(payload, &w.evse.State); err == nil {
+			if status, _ := w.statusFromEvseStatus(w.evse.State.Iec61851State); status != prev && w.lp != nil {
+				w.lp.RequestUpdate()
+			}
+		}
 	case "meter/all_values":
 		if !w.hasFeature(warp.FeatureMeterAllValues) || w.hasFeature(warp.FeatureMeters) {
 			return nil
 		}
-		err = json.Unmarshal(payload, &w.meter.TmpValues)
-		if len(w.meter.TmpValues) > 5 {
-			copy(w.meter.Voltages[:], w.meter.TmpValues[:3])
-			copy(w.meter.Currents[:], w.meter.TmpValues[3:6])
+		var values []float64
+		if err = json.Unmarshal(payload, &values); err == nil && len(values) > 5 {
+			copy(w.meter.Voltages[:], values[:3])
+			copy(w.meter.Currents[:], values[3:6])
+			w.hasVoltages, w.hasCurrents = true, true
 		}
 	case "meter/values":
 		if !w.hasFeature(warp.FeatureMeter) || w.hasFeature(warp.FeatureMeters) {
@@ -327,13 +349,14 @@ func (w *WarpWS) handleEvent(topic string, payload json.RawMessage) error {
 			w.meterMap[id] = i
 		}
 	case metersValuesTopic:
-		if err := json.Unmarshal(payload, &w.meter.TmpValues); err != nil {
+		var values []float64
+		if err := json.Unmarshal(payload, &values); err != nil {
 			return err
 		}
 
 		get := func(id int) (float64, bool) {
-			if idx, ok := w.meterMap[id]; ok && idx < len(w.meter.TmpValues) {
-				return w.meter.TmpValues[idx], true
+			if idx, ok := w.meterMap[id]; ok && idx < len(values) {
+				return values[idx], true
 			}
 			return 0, false
 		}
@@ -348,9 +371,11 @@ func (w *WarpWS) handleEvent(topic string, payload json.RawMessage) error {
 		for p, ids := range s.Phases {
 			if v, ok := get(ids.CurrentID); ok {
 				w.meter.Currents[p] = v
+				w.hasCurrents = true
 			}
 			if v, ok := get(ids.VoltageID); ok {
 				w.meter.Voltages[p] = v
+				w.hasVoltages = true
 			}
 		}
 	case "power_manager/state":
@@ -435,23 +460,35 @@ func (w *WarpWS) totalEnergy() (float64, error) {
 func (w *WarpWS) currents() (float64, float64, float64, error) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
+	if !w.hasCurrents {
+		return 0, 0, 0, api.ErrNotAvailable
+	}
 	return w.meter.Currents[0], w.meter.Currents[1], w.meter.Currents[2], nil
 }
 
 func (w *WarpWS) voltages() (float64, float64, float64, error) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
+	if !w.hasVoltages {
+		return 0, 0, 0, api.ErrNotAvailable
+	}
 	return w.meter.Voltages[0], w.meter.Voltages[1], w.meter.Voltages[2], nil
 }
 
-// identify prefers the vehicle mac read via ISO 15118 over the RFID tag
-func (w *WarpWS) identify() (string, error) {
+// identify reports the vehicle mac read via ISO 15118 before the RFID tag
+func (w *WarpWS) identify() ([]string, error) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
+
+	var ids []string
 	if w.evState != nil && w.evState.Mac != "" {
-		return w.evState.Mac, nil
+		ids = append(ids, w.evState.Mac)
 	}
-	return w.chargeTracker.AuthorizationInfo.TagId, nil
+	if tag := w.chargeTracker.AuthorizationInfo.TagId; tag != "" {
+		ids = append(ids, tag)
+	}
+
+	return ids, nil
 }
 
 // soc implements the api.Battery interface
@@ -572,4 +609,13 @@ func (w *WarpWS) getWarpType() (string, error) {
 	uri := fmt.Sprintf("%s/info/name", w.URI)
 	err := w.GetJSON(uri, &res)
 	return res.WarpType, err
+}
+
+var _ loadpoint.Controller = (*WarpWS)(nil)
+
+// LoadpointControl implements loadpoint.Controller
+func (w *WarpWS) LoadpointControl(lp loadpoint.API) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.lp = lp
 }

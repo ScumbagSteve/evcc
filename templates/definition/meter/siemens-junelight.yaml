@@ -9,11 +9,14 @@ requirements:
       Die Batterie muss mit dem Installer Zugang auf Loxone gestellt werden.
     en: |
       The battery has to be set to Loxone with the installer account.
+protocols: [modbus]
 params:
   - name: usage
     choice: ["grid", "pv", "battery"]
   - name: modbus
     choice: ["tcpip"]
+    id: 1
+    timeout: 5s
   - preset: battery-params
 render: |
   type: custom
@@ -25,7 +28,6 @@ render: |
       address: 14
       type: holding
       decode: int32 
-    timeout: 5s
   {{- end }}
   {{- if eq .usage "pv" }}
   power:
@@ -35,7 +37,6 @@ render: |
       address: 16
       type: holding
       decode: int32 
-    timeout: 5s
   {{- end }}
   {{- if eq .usage "battery" }}
   power:

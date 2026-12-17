@@ -15,6 +15,7 @@ products:
 capabilities: ["dim"]
 requirements:
   evcc: ["sponsorship"]
+protocols: [modbus]
 params:
   - name: modbus
     choice: ["rs485", "tcpip"]
@@ -23,8 +24,8 @@ params:
     id: 1
   - name: connector
   - name: timeout
+    deprecated: true
 render: |
   type: pracht-alpha
   {{- include "modbus" . }}
   connector: {{ .connector }}
-  timeout: {{ .timeout }}

@@ -36,6 +36,8 @@ const (
 	ModbusParamHost     = "host"
 	ModbusParamPort     = "port"
 	ModbusParamRTU      = "rtu"
+	ModbusParamDelay    = "delay"
+	ModbusParamTimeout  = "timeout"
 )
 
 const (
@@ -51,6 +53,7 @@ var (
 	ModbusParams = []string{
 		ModbusParamId, ModbusParamDevice, ModbusParamBaudrate, ModbusParamComset,
 		ModbusParamURI, ModbusParamHost, ModbusParamPort, ModbusParamRTU,
+		ModbusParamDelay, ModbusParamTimeout,
 	}
 
 	ModbusConnectionTypes = []string{
@@ -59,11 +62,12 @@ var (
 )
 
 const (
-	RequirementSponsorship = "sponsorship" // Sponsorship is required
-	RequirementSkipTest    = "skiptest"    // Template should be rendered but not tested
+	RequirementSponsorship  = "sponsorship"  // Sponsorship is required
+	RequirementSkipTest     = "skiptest"     // Template should be rendered but not tested
+	RequirementRemoteAccess = "remoteaccess" // Remote access must be enabled, e.g. for public callback endpoints
 )
 
-var ValidRequirements = []string{RequirementSponsorship, RequirementSkipTest}
+var ValidRequirements = []string{RequirementSponsorship, RequirementSkipTest, RequirementRemoteAccess}
 
 var predefinedTemplateProperties = slices.Concat(
 	[]string{"type", "template", "name"}, ModbusParams, ModbusConnectionTypes,
@@ -218,6 +222,7 @@ type Param struct {
 	Private     bool         `json:",omitempty"` // value should be redacted in bug reports, e.g. email, locations, ...
 	Advanced    bool         `json:",omitempty"` // cli if the user does not need to be asked. Requires a "Default" to be defined.
 	Deprecated  bool         `json:",omitempty"` // if the parameter is deprecated and thus should not be presented in the cli or docs
+	Readonly    bool         `json:",omitempty"` // display-only service value for copying, never part of the config
 	Default     string       `json:",omitempty"` // default value if no user value is provided in the configuration
 	Example     string       `json:",omitempty"` // cli example value
 	Value       string       `json:"-"`          // user provided value via cli configuration
@@ -226,6 +231,8 @@ type Param struct {
 	Usages      []string     `json:",omitempty"` // restrict param to these usage types, e.g. "battery" for home battery capacity
 	Type        ParamType    // string representation of the value type, "string" is default
 	Choice      []string     `json:",omitempty"` // defines a set of choices, e.g. "grid", "pv", "battery", "charge" for "usage"
+	Class       string       `json:",omitempty"` // device class for Type "device", e.g. "charger"
+	Usage       string       `json:",omitempty"` // usage context the referenced device is configured for, e.g. "switch"
 	Service     string       `json:",omitempty"` // defines a service to provide choices
 	Pattern     *Pattern     `json:",omitempty"` // regex pattern and examples for input validation
 
@@ -234,12 +241,17 @@ type Param struct {
 	Comset   string `json:",omitempty"` // device specific default for modbus RS485 comset
 	Port     int    `json:",omitempty"` // device specific default for modbus TCPIP port
 	ID       int    `json:",omitempty"` // device specific default for modbus ID
+	Delay    string `json:",omitempty"` // device specific default for modbus delay
+	Timeout  string `json:",omitempty"` // device specific default for modbus timeout
 }
 
 // DefaultValue returns a default or example value depending on the renderMode
 func (p *Param) DefaultValue(renderMode int) any {
 	// return empty list to allow iterating over in template
 	if p.Type == TypeList {
+		if renderMode == RenderModeUnitTest && p.Example != "" {
+			return []string{p.Example}
+		}
 		return []string{}
 	}
 	if p.Type == TypeZones {
@@ -322,8 +334,10 @@ func (p Param) MarshalJSON() ([]byte, error) {
 // Product contains naming information about a product a template supports
 type Product struct {
 	Brand        string       // product brand
-	Description  TextLanguage `json:",omitempty"` // product name
+	Description  TextLanguage // product name
 	Capabilities []Capability `json:",omitempty"` // appended to template-level capabilities
+	Caveats      []Caveat     `json:",omitempty"` // appended to template-level caveats
+	Link         string       `json:",omitempty"` // integration provider link, overrides template-level link
 }
 
 // Title returns the product title in the given language

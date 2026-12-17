@@ -26,6 +26,7 @@ import (
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/api/implement"
 	"github.com/evcc-io/evcc/util"
+	"github.com/evcc-io/evcc/util/grid"
 	"github.com/evcc-io/evcc/util/modbus"
 	"github.com/evcc-io/evcc/util/sponsor"
 )
@@ -41,6 +42,7 @@ const (
 	ablRegFirmware    = 0x01
 	ablRegStatus      = 0x04
 	ablRegModifyState = 0x05
+	ablRegSystemFlags = 0x06
 	ablRegEnabled     = 0x0F
 	ablRegAmpsConfig  = 0x14
 	ablRegStatusLong  = 0x2E
@@ -48,6 +50,9 @@ const (
 	ablAmpsDisabled uint16 = 0x03E8
 
 	ablSensorPresent = 1 << 5
+
+	ablB1B2Disabled           = 1 << 4
+	ablB1B2DisabledPowerCycle = 1 << 14
 )
 
 var ablStatus = map[byte]string{
@@ -82,31 +87,22 @@ func init() {
 
 // NewABLeMHFromConfig creates a ABLeMH charger from generic config
 func NewABLeMHFromConfig(ctx context.Context, other map[string]any) (api.Charger, error) {
-	cc := struct {
-		modbus.Settings `mapstructure:",squash"`
-		Timeout         time.Duration
-	}{
-		Settings: modbus.Settings{
-			ID: 1,
-		},
+	cc := modbus.Settings{
+		ID: 1,
 	}
 
 	if err := util.DecodeOther(other, &cc); err != nil {
 		return nil, err
 	}
 
-	return NewABLeMH(ctx, cc.URI, cc.Device, cc.Comset, cc.Baudrate, cc.ID, cc.Timeout)
+	return NewABLeMH(ctx, cc)
 }
 
 // NewABLeMH creates ABLeMH charger
-func NewABLeMH(ctx context.Context, uri, device, comset string, baudrate int, slaveID uint8, timeout time.Duration) (api.Charger, error) {
-	conn, err := modbus.NewConnection(ctx, uri, device, comset, baudrate, modbus.Ascii, slaveID)
+func NewABLeMH(ctx context.Context, settings modbus.Settings) (api.Charger, error) {
+	conn, err := settings.Connection(ctx, modbus.Ascii)
 	if err != nil {
 		return nil, err
-	}
-
-	if timeout > 0 {
-		conn.Timeout(timeout)
 	}
 
 	if !sponsor.IsAuthorized() {
@@ -130,7 +126,23 @@ func NewABLeMH(ctx context.Context, uri, device, comset string, baudrate int, sl
 		implement.Has(wb, implement.PhaseCurrents(wb.currents))
 	}
 
+	if flags, err := wb.systemFlags(); err != nil {
+		log.DEBUG.Printf("system flags: %v", err)
+	} else if flags&(ablB1B2Disabled|ablB1B2DisabledPowerCycle) != 0 {
+		log.WARN.Printf("charging release by group master required (system flags: %04x), set operating mode to 'Standalone eMH' using the ABL Configuration Software", flags)
+	}
+
 	return wb, nil
+}
+
+// systemFlags returns the lower 16 bits of the system flags register
+func (wb *ABLeMH) systemFlags() (uint16, error) {
+	b, err := wb.get(ablRegSystemFlags, 2)
+	if err != nil {
+		return 0, err
+	}
+
+	return binary.BigEndian.Uint16(b[2:]), nil
 }
 
 func (wb *ABLeMH) set(reg, val uint16) error {
@@ -229,7 +241,7 @@ func (wb *ABLeMH) MaxCurrentMillis(current float64) error {
 // currentPower implements the api.Meter interface
 func (wb *ABLeMH) currentPower() (float64, error) {
 	l1, l2, l3, err := wb.currents()
-	return 230 * (l1 + l2 + l3), err
+	return grid.CurrentsToPower(l1, l2, l3), err
 }
 
 // Currents implements the api.PhaseCurrents interface
@@ -259,6 +271,13 @@ func (wb *ABLeMH) Diagnose() {
 	b, err := wb.get(ablRegFirmware, 2)
 	if err == nil {
 		fmt.Printf("Firmware: %0 x\n", b)
+	}
+
+	if flags, err := wb.systemFlags(); err != nil {
+		fmt.Printf("System flags: %v\n", err)
+	} else {
+		fmt.Printf("System flags: %04x (B1->B2 disabled: %t, after power-cycle: %t)\n", flags,
+			flags&ablB1B2Disabled != 0, flags&ablB1B2DisabledPowerCycle != 0)
 	}
 }
 

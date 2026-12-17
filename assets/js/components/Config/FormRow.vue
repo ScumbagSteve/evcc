@@ -1,13 +1,13 @@
-<!-- eslint-disable vue/no-v-html -->
+<!-- oxlint-disable vue/no-v-html -->
 <template>
-	<div class="mb-4">
+	<div class="form-row">
 		<label :for="id">
 			<div class="form-label">
 				{{ label }}
 				<small v-if="deprecated" class="evcc-gray">{{
 					$t("config.form.deprecated")
 				}}</small>
-				<small v-else-if="optional" class="evcc-gray">{{
+				<small v-else-if="optional && !readonly" class="evcc-gray">{{
 					$t("config.form.optional")
 				}}</small>
 			</div>
@@ -29,6 +29,7 @@
 					{{ $t("config.general.docsLink") }}
 				</a>
 			</div>
+			<slot name="footer" />
 			<div v-if="danger" class="alert alert-danger my-2" role="alert">
 				<strong>{{ $t("config.form.danger") }}:</strong> {{ danger }}
 			</div>
@@ -49,6 +50,7 @@ export default {
 		help: String,
 		optional: Boolean,
 		deprecated: Boolean,
+		readonly: Boolean,
 		error: String,
 		warning: String,
 		danger: String,
@@ -62,3 +64,8 @@ export default {
 	},
 };
 </script>
+<style scoped>
+.form-row {
+	margin-bottom: 1.5rem;
+}
+</style>

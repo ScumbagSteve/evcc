@@ -11,6 +11,8 @@ import (
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/coder/websocket"
+	"github.com/evcc-io/evcc/server/network"
+	"github.com/evcc-io/evcc/server/service"
 	"github.com/evcc-io/evcc/util"
 	"github.com/evcc-io/evcc/util/sponsor"
 	"github.com/hashicorp/yamux"
@@ -35,6 +37,7 @@ type Tunnel struct {
 
 	mu      sync.Mutex
 	session *yamux.Session
+	lastErr error
 }
 
 // NewTunnel creates a new tunnel client.
@@ -66,6 +69,7 @@ func (t *Tunnel) run() {
 		ok, err := t.connect(ctx)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			t.log.ERROR.Printf("tunnel: %v", err)
+			t.setError(err)
 		}
 
 		// rejected credentials will not self-heal; a new token requires a restart
@@ -90,7 +94,7 @@ func (t *Tunnel) connect(ctx context.Context) (bool, error) {
 	conn, resp, err := websocket.Dial(ctx, t.tunnelURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{
 			"Authorization":   []string{"Bearer " + t.token},
-			"X-Sponsor-Token": []string{sponsor.Token},
+			"X-Sponsor-Token": []string{sponsor.Token()},
 			"User-Agent":      []string{"evcc/" + util.FormattedVersion()},
 		},
 	})
@@ -139,6 +143,9 @@ func (t *Tunnel) connect(ctx context.Context) (bool, error) {
 func (t *Tunnel) changeState(session *yamux.Session, err error) {
 	t.mu.Lock()
 	t.session = session
+	if session != nil {
+		t.lastErr = nil
+	}
 	t.mu.Unlock()
 
 	if t.onStateChange != nil {
@@ -154,6 +161,23 @@ func (t *Tunnel) changeState(session *yamux.Session, err error) {
 			t.log.INFO.Println("tunnel disconnected:", err)
 		}
 	}
+}
+
+func (t *Tunnel) setError(err error) {
+	t.mu.Lock()
+	t.lastErr = err
+	t.mu.Unlock()
+
+	if t.onStateChange != nil {
+		t.onStateChange()
+	}
+}
+
+// Error returns the last connection error, if any.
+func (t *Tunnel) Error() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lastErr
 }
 
 // IsConnected returns whether the tunnel is currently connected.
@@ -194,6 +218,12 @@ func (t *Tunnel) basicAuthMiddleware(next http.Handler) http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// public routes and the OAuth redirect (state-token gated) need no credentials
+		if r.Method == http.MethodGet && (service.IsPublic(r.URL.Path) || r.URL.Path == network.CallbackPath) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		user, pass, ok := r.BasicAuth()
 		if !ok || t.authenticate == nil {
 			rejectAuth(w)

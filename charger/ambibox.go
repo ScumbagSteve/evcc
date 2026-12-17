@@ -110,12 +110,12 @@ func NewAmbiboxFromConfig(ctx context.Context, other map[string]any) (api.Charge
 		return nil, api.ErrSponsorRequired
 	}
 
-	return NewAmbibox(ctx, cc.URI, cc.ID, cc.Connector)
+	return NewAmbibox(ctx, cc.TcpSettings, cc.Connector)
 }
 
 // NewAmbibox creates an Ambibox charger
-func NewAmbibox(ctx context.Context, uri string, id uint8, connector int) (*Ambibox, error) {
-	conn, err := modbus.NewConnection(ctx, uri, "", "", 0, modbus.Tcp, id)
+func NewAmbibox(ctx context.Context, settings modbus.TcpSettings, connector int) (*Ambibox, error) {
+	conn, err := settings.Connection(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -356,13 +356,13 @@ func (wb *Ambibox) Soc() (float64, error) {
 var _ api.BatteryCapacity = (*Ambibox)(nil)
 
 // Capacity implements the api.BatteryCapacity interface
-func (wb *Ambibox) Capacity() float64 {
+func (wb *Ambibox) Capacity() (float64, error) {
 	b, err := wb.input()
 	if err != nil {
-		return 0
+		return 0, err
 	}
 
-	return f32(b, ambiCapacity) / 1e3
+	return f32(b, ambiCapacity) / 1e3, nil
 }
 
 var _ api.Resurrector = (*Ambibox)(nil)
